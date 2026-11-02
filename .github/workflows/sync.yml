@@ -28,15 +28,6 @@ jobs:
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git config --global user.name "github-actions[bot]"
 
-      # ---------- 安装 OpenWrt 构建依赖 ----------
-      - name: Install OpenWrt Build Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential gawk gettext file unzip bzip2 wget python3 perl \
-            libncurses-dev libssl-dev zlib1g-dev rsync python3-setuptools \
-            swig curl git
-
       # ---------- 同步 msd_lite (框架从 immortalwrt, 源码从 upstream) ----------
       - name: Update msd_lite
         shell: bash
@@ -46,6 +37,16 @@ jobs:
           REPO="https://github.com/rozhuk-im/msd_lite.git"
           PACKAGE_DIR="msd_lite"
           MAKEFILE="${PACKAGE_DIR}/Makefile"
+
+          # 先保存本地已有的 Commit/Date/Hash，避免被 immortalwrt 覆盖后每次白跑 openwrt 重算
+          LOCAL_COMMIT=""
+          LOCAL_DATE=""
+          LOCAL_HASH=""
+          if [ -f "$MAKEFILE" ]; then
+            LOCAL_COMMIT="$(sed -n 's/^PKG_SOURCE_VERSION:=//p' "$MAKEFILE")"
+            LOCAL_DATE="$(sed -n 's/^PKG_SOURCE_DATE:=//p' "$MAKEFILE")"
+            LOCAL_HASH="$(sed -n 's/^PKG_MIRROR_HASH:=//p' "$MAKEFILE")"
+          fi
 
           # 1. 拉取 ImmortalWrt 最新打包框架
           rm -rf temp-pkgs
@@ -83,10 +84,30 @@ jobs:
 
           CURRENT_COMMIT="$(sed -n 's/^PKG_SOURCE_VERSION:=//p' "$MAKEFILE")"
 
+          # 若 ImmortalWrt 框架自带的 commit 已经是最新，直接退出当前 step
           if [ "$CURRENT_COMMIT" = "$LATEST_COMMIT" ]; then
-            echo "msd_lite is already up to date."
-            exit 0 # 无源码更新，跳过后续 hash 计算，但继续同步其他包
+            echo "msd_lite in immortalwrt is already at latest commit."
+            exit 0
           fi
+
+          # 若本地已算过该 LATEST_COMMIT 的 Hash，且框架 Makefile 包含目标字段，直接复用缓存
+          if [ "$LOCAL_COMMIT" = "$LATEST_COMMIT" ] && [ -n "$LOCAL_DATE" ] \
+             && echo "$LOCAL_HASH" | grep -qE '^[0-9a-fA-F]{64}$' \
+             && grep -q '^PKG_SOURCE_DATE:=' "$MAKEFILE" \
+             && grep -q '^PKG_MIRROR_HASH:=' "$MAKEFILE"; then
+            echo "msd_lite already synced to latest commit ($LATEST_COMMIT), reusing cached hash."
+            sed -i "s/^PKG_SOURCE_DATE:=.*/PKG_SOURCE_DATE:=${LOCAL_DATE}/" "$MAKEFILE"
+            sed -i "s/^PKG_SOURCE_VERSION:=.*/PKG_SOURCE_VERSION:=${LOCAL_COMMIT}/" "$MAKEFILE"
+            sed -i "s/^PKG_MIRROR_HASH:=.*/PKG_MIRROR_HASH:=${LOCAL_HASH}/" "$MAKEFILE"
+            exit 0
+          fi
+
+          # 仅在确实有新版本需要重算 Hash 时才安装构建依赖
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential gawk gettext file unzip bzip2 wget python3 perl \
+            libncurses-dev libssl-dev zlib1g-dev rsync python3-setuptools \
+            swig curl git
 
           # 3. 获取最新 commit 的日期
           rm -rf temp-msd-lite
@@ -104,21 +125,17 @@ jobs:
           cp -a "$PACKAGE_DIR"/. temp-openwrt/package/mypkgs/msd_lite/
           cd temp-openwrt
 
-          # 生成默认 .config 以跳过 menuconfig 交互
           touch .config
           make defconfig
 
-          # 更新 Makefile 参数并清理旧 Hash
           sed -i "s/^PKG_SOURCE_DATE:=.*/PKG_SOURCE_DATE:=${SOURCE_DATE}/" package/mypkgs/msd_lite/Makefile
           sed -i "s/^PKG_SOURCE_VERSION:=.*/PKG_SOURCE_VERSION:=${LATEST_COMMIT}/" package/mypkgs/msd_lite/Makefile
           sed -i '/^PKG_HASH:=/d' package/mypkgs/msd_lite/Makefile
           sed -i '/^PKG_MIRROR_HASH:=/d' package/mypkgs/msd_lite/Makefile
 
-          # 触发 OpenWrt 下载并生成新 Hash
           make package/mypkgs/msd_lite/download V=s
           make package/mypkgs/msd_lite/check FIXUP=1 V=s
 
-          # 严格校验生成的 SHA256 Hash 格式
           HASH_VALUE="$(sed -n 's/^PKG_MIRROR_HASH:=//p' package/mypkgs/msd_lite/Makefile)"
           if ! echo "$HASH_VALUE" | grep -qE '^[0-9a-fA-F]{64}$'; then
             echo "ERROR: Invalid or missing PKG_MIRROR_HASH: $HASH_VALUE"
@@ -137,14 +154,59 @@ jobs:
           rm -rf temp-luci
           git clone --depth=1 https://github.com/immortalwrt/luci.git temp-luci
 
-          if [ ! -d "temp-luci/applications/luci-app-msd_lite" ]; then
-            echo "ERROR: temp-luci/applications/luci-app-msd_lite not found, aborting to avoid wiping local package"
+          if [ ! -f "temp-luci/applications/luci-app-msd_lite/Makefile" ]; then
+            echo "ERROR: temp-luci/applications/luci-app-msd_lite/Makefile not found, aborting"
             exit 1
           fi
+
+          # 实际修复：immortalwrt/luci 默认使用 ../../luci.mk，需转换为绝对路径以适配 package/ 目录
+          sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|' \
+            temp-luci/applications/luci-app-msd_lite/Makefile
 
           rm -rf luci-app-msd_lite
           rsync -a --delete temp-luci/applications/luci-app-msd_lite/ luci-app-msd_lite/
           rm -rf temp-luci
+
+      # ---------- 同步 rtp2httpd & luci-app-rtp2httpd ----------
+      - name: Fetch rtp2httpd & luci-app-rtp2httpd
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf temp-rtp2httpd
+          git clone --depth=1 https://github.com/stackia/rtp2httpd.git temp-rtp2httpd
+
+          RTP_DIR="temp-rtp2httpd/openwrt-support/rtp2httpd"
+          LUCI_DIR="temp-rtp2httpd/openwrt-support/luci-app-rtp2httpd"
+
+          # 1. 防御性检查
+          if [ ! -f "${RTP_DIR}/Makefile.versioned" ] || [ ! -f "${LUCI_DIR}/Makefile.versioned" ]; then
+            echo "ERROR: Makefile.versioned not found in upstream repo, aborting to avoid wiping local packages"
+            exit 1
+          fi
+
+          # 2. 启用官方预生成的固定版本 Makefile
+          mv -f "${RTP_DIR}/Makefile.versioned" "${RTP_DIR}/Makefile"
+          mv -f "${LUCI_DIR}/Makefile.versioned" "${LUCI_DIR}/Makefile"
+
+          # 3. 校验 Hash（当前命中 PKG_HASH，保留 PKG_MIRROR_HASH 作为未来上游切换源码模式的回退）
+          HASH_VALUE="$(sed -n 's/^PKG_HASH:=//p' "${RTP_DIR}/Makefile")"
+          if [ -z "$HASH_VALUE" ]; then
+            HASH_VALUE="$(sed -n 's/^PKG_MIRROR_HASH:=//p' "${RTP_DIR}/Makefile")"
+          fi
+          if ! echo "$HASH_VALUE" | grep -qE '^[0-9a-fA-F]{64}$'; then
+            echo "ERROR: Invalid or missing Hash in rtp2httpd Makefile: $HASH_VALUE"
+            exit 1
+          fi
+
+          # 4. 防御性兜底：上游已使用 $(TOPDIR)/feeds/luci/luci.mk，保留此行防未来上游退化
+          sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|' \
+            "${LUCI_DIR}/Makefile"
+
+          # 5. 同步至本地仓库目录
+          rm -rf rtp2httpd luci-app-rtp2httpd
+          rsync -a --delete "${RTP_DIR}/" rtp2httpd/
+          rsync -a --delete "${LUCI_DIR}/" luci-app-rtp2httpd/
+          rm -rf temp-rtp2httpd
 
       # ---------- 同步 wrtbwmon & luci-app-wrtbwmon ----------
       - name: Fetch wrtbwmon & luci-app-wrtbwmon
@@ -153,10 +215,14 @@ jobs:
           rm -rf temp-small-package
           git clone --depth=1 https://github.com/kenzok8/small-package.git temp-small-package
 
-          if [ ! -d "temp-small-package/wrtbwmon" ] || [ ! -d "temp-small-package/luci-app-wrtbwmon" ]; then
-            echo "ERROR: expected source dirs not found in small-package repo, aborting to avoid wiping local packages"
+          if [ ! -f "temp-small-package/wrtbwmon/Makefile" ] || [ ! -f "temp-small-package/luci-app-wrtbwmon/Makefile" ]; then
+            echo "ERROR: expected Makefiles not found in small-package repo, aborting"
             exit 1
           fi
+
+          # 防御性兜底：确保 luci.mk 引用路径统一
+          sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|' \
+            temp-small-package/luci-app-wrtbwmon/Makefile
 
           rm -rf wrtbwmon luci-app-wrtbwmon
           rsync -a --delete temp-small-package/wrtbwmon/ wrtbwmon/
@@ -167,7 +233,7 @@ jobs:
       - name: Commit & push changes
         run: |
           set -euo pipefail
-          git add msd_lite luci-app-msd_lite wrtbwmon luci-app-wrtbwmon
+          git add msd_lite luci-app-msd_lite rtp2httpd luci-app-rtp2httpd wrtbwmon luci-app-wrtbwmon
 
           if git diff --cached --quiet; then
             echo "No changes to commit"
@@ -176,6 +242,5 @@ jobs:
 
           git commit -m "Sync mypkgs: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 
-          # 使用当前实际分支名，避免硬编码 main 导致推送到错误分支
           BRANCH="${GITHUB_REF_NAME}"
           git push "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" "HEAD:${BRANCH}"
